@@ -1,3 +1,5 @@
+# Changie configuration for the git-cliff based changelog generator.
+# https://changie.dev
 changesDir: .changes
 unreleasedDir: unreleased
 headerPath: ../.changie/CHANGELOG_HEADER.md
