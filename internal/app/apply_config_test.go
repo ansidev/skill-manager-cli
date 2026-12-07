@@ -176,3 +176,265 @@ func assertNoApplyPlan(t *testing.T, output string) {
 		}
 	}
 }
+
+func TestApplyFailsFastOnConflictFromCustomConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repoA := filepath.Join(root, "repo-a")
+	writeFile(t, filepath.Join(repoA, "skills", "shared", "SKILL.md"), "# From A\n")
+	target := filepath.Join(root, "agent", "skills")
+	conflict := filepath.Join(root, "elsewhere", "conflict.yaml")
+	writeFile(t, conflict, "dirs:\n  pi: "+target+"\nskills:\n  - repo: "+repoA+"\n    provider:\n      type: local\n    skills:\n      - name: shared\n  - repo: unreachable/repo\n    provider:\n      type: custom\n      base_url: http://127.0.0.1:9/git\n    skills:\n      - name: shared\n        state: uninstalled\n")
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	err := app.Run([]string{"skill", "apply", "--yes", "--agents", "pi", "--config", conflict})
+	if err == nil {
+		t.Fatalf("apply should fail fast on a conflicting custom config:\n%s", output.String())
+	}
+	assertOutputContains(t, output.String(), "Skill conflicts", "conflicting states", "repo-a", "unreachable/repo")
+	assertNoApplyPlan(t, output.String())
+	if bytes.Contains(output.Bytes(), []byte("Clone repo")) {
+		t.Fatalf("fail-fast must exit before acquiring any repository:\n%s", output.String())
+	}
+	assertPathMissing(t, filepath.Join(root, ".agents", "skills", "shared"))
+	assertPathMissing(t, filepath.Join(target, "shared"))
+}
+
+func TestApplyDryRunWithCustomConfigChangesNoFiles(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "custom", "SKILL.md"), "# Custom\n")
+	target := filepath.Join(root, "agent", "skills")
+	installConfig := filepath.Join(root, "elsewhere", "install.yaml")
+	writeFile(t, installConfig, customLocalConfig(target, repository, "custom"))
+	uninstallConfig := filepath.Join(root, "elsewhere", "uninstall.yaml")
+	writeFile(t, uninstallConfig, "dirs:\n  pi: "+target+"\nskills:\n  - repo: "+repository+"\n    provider:\n      type: local\n    skills:\n      - name: custom\n        state: uninstalled\n")
+	storePath := filepath.Join(root, ".agents", "skills", "custom")
+	linkPath := filepath.Join(target, "custom")
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+
+	// A dry run of an install must not create anything.
+	if err := app.Run([]string{"skill", "apply", "--yes", "--dry-run", "--agents", "pi", "--config", installConfig}); err != nil {
+		t.Fatalf("dry run returned error: %v\n%s", err, output.String())
+	}
+	assertOutputContains(t, output.String(), "Skills to install", "custom")
+	assertPathMissing(t, storePath)
+	assertPathMissing(t, linkPath)
+
+	// Install for real, then dry run an uninstall: nothing may be removed.
+	if err := app.Run([]string{"skill", "apply", "--yes", "--agents", "pi", "--config", installConfig}); err != nil {
+		t.Fatalf("apply returned error: %v\n%s", err, output.String())
+	}
+	assertLinkTarget(t, linkPath, storePath)
+
+	output.Reset()
+	if err := app.Run([]string{"skill", "apply", "--yes", "--dry-run", "--agents", "pi", "--config", uninstallConfig}); err != nil {
+		t.Fatalf("dry run returned error: %v\n%s", err, output.String())
+	}
+	assertOutputContains(t, output.String(), "Skills to uninstall", "custom")
+	assertLinkTarget(t, linkPath, storePath)
+	if _, err := os.Stat(filepath.Join(storePath, "SKILL.md")); err != nil {
+		t.Fatalf("dry run removed the stored skill: %v", err)
+	}
+}
+
+func TestApplyCustomConfigHonorsOverwrite(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "example", "SKILL.md"), "# Upstream\n")
+	target := filepath.Join(root, "agent", "skills")
+	storePath := filepath.Join(root, ".agents", "skills", "example")
+	writeFile(t, filepath.Join(target, "example", "user.txt"), "replace me\n")
+	writeFile(t, filepath.Join(storePath, "SKILL.md"), "# Local\n")
+	writeFile(t, filepath.Join(storePath, "stale.txt"), "remove me\n")
+	customConfig := filepath.Join(root, "elsewhere", "custom.yaml")
+	writeFile(t, customConfig, customLocalConfig(target, repository, "example"))
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "apply", "--yes", "--overwrite", "--agents", "pi", "--config", customConfig}); err != nil {
+		t.Fatalf("apply --overwrite with a custom config returned error: %v\n%s", err, output.String())
+	}
+	assertLinkTarget(t, filepath.Join(target, "example"), storePath)
+	contents, err := os.ReadFile(filepath.Join(storePath, "SKILL.md"))
+	if err != nil || string(contents) != "# Upstream\n" {
+		t.Fatalf("stored skill contents = %q, %v; want upstream contents", contents, err)
+	}
+	if _, err := os.Lstat(filepath.Join(storePath, "stale.txt")); !os.IsNotExist(err) {
+		t.Fatalf("stale store entry error = %v, want not exist", err)
+	}
+}
+
+func TestApplyCustomConfigHonorsSkillDirs(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "custom", "SKILL.md"), "# Custom\n")
+	configuredTarget := filepath.Join(root, "agent", "skills")
+	selectedTarget := filepath.Join(root, "selected", "skills")
+	customConfig := filepath.Join(root, "elsewhere", "custom.yaml")
+	writeFile(t, customConfig, customLocalConfig(configuredTarget, repository, "custom"))
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "apply", "--yes", "--skill-dirs", selectedTarget, "--config", customConfig}); err != nil {
+		t.Fatalf("apply --skill-dirs with a custom config returned error: %v\n%s", err, output.String())
+	}
+	assertLinkTarget(t, filepath.Join(selectedTarget, "custom"), filepath.Join(root, ".agents", "skills", "custom"))
+	assertPathMissing(t, filepath.Join(configuredTarget, "custom"))
+}
+
+func TestApplyCustomConfigIsNotModified(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "custom", "SKILL.md"), "# Custom\n")
+	target := filepath.Join(root, "agent", "skills")
+	customConfig := filepath.Join(root, "elsewhere", "custom.yaml")
+	writeFile(t, customConfig, customLocalConfig(target, repository, "custom"))
+	before, err := os.ReadFile(customConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "apply", "--yes", "--agents", "pi", "--config", customConfig}); err != nil {
+		t.Fatalf("apply returned error: %v\n%s", err, output.String())
+	}
+
+	after, err := os.ReadFile(customConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("apply modified the custom config:\nbefore: %q\nafter:  %q", before, after)
+	}
+	assertPathMissing(t, filepath.Join(root, "config.yaml"))
+}
+
+func TestApplyRejectsBlankCustomConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	app := New("dev", "test")
+	for _, blank := range []string{"", "   "} {
+		var output bytes.Buffer
+		app.Writer = &output
+		err := app.Run([]string{"skill", "apply", "--yes", "--agents", "pi", "--config", blank})
+		if err == nil {
+			t.Fatalf("apply should reject --config %q:\n%s", blank, output.String())
+		}
+		assertOutputContains(t, err.Error(), "--config", "config path is empty")
+		assertNoApplyPlan(t, output.String())
+	}
+}
+
+func TestApplyExpandsTildeInCustomConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "custom", "SKILL.md"), "# Custom\n")
+	target := filepath.Join(root, "agent", "skills")
+	writeFile(t, filepath.Join(root, "alt.yaml"), customLocalConfig(target, repository, "custom"))
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "apply", "--yes", "--agents", "pi", "--config", "~/alt.yaml"}); err != nil {
+		t.Fatalf("apply with a ~/ config returned error: %v\n%s", err, output.String())
+	}
+	assertOutputContains(t, output.String(), "Skills to install", "custom")
+	assertLinkTarget(t, filepath.Join(target, "custom"), filepath.Join(root, ".agents", "skills", "custom"))
+}
+
+func TestApplyConfigFlagIsRejectedByOtherCommands(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, command := range []string{"install", "uninstall"} {
+		t.Run(command, func(t *testing.T) {
+			app := New("dev", "test")
+			var output bytes.Buffer
+			app.Writer = &output
+			err := app.Run([]string{"skill", command, "--config", "x"})
+			if err == nil {
+				t.Fatalf("%s should reject --config:\n%s", command, output.String())
+			}
+			assertOutputContains(t, err.Error(), "flag provided but not defined")
+		})
+	}
+}
+
+func TestOtherCommandsUseWorkingDirectoryConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	repository := filepath.Join(root, "repository")
+	writeFile(t, filepath.Join(repository, "skills", "custom", "SKILL.md"), "# Custom\n")
+	target := filepath.Join(root, "agent", "skills")
+	writeFile(t, filepath.Join(root, "config.yaml"), customLocalConfig(target, repository, "custom"))
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "install", "-y"}); err != nil {
+		t.Fatalf("install using ./config.yaml returned error: %v\n%s", err, output.String())
+	}
+	assertLinkTarget(t, filepath.Join(target, "custom"), filepath.Join(root, ".agents", "skills", "custom"))
+
+	if err := app.Run([]string{"skill", "uninstall", "--skill", "custom", "-y"}); err != nil {
+		t.Fatalf("uninstall using ./config.yaml returned error: %v\n%s", err, output.String())
+	}
+	assertPathMissing(t, filepath.Join(target, "custom"))
+	assertPathMissing(t, filepath.Join(root, ".agents", "skills", "custom"))
+}
+
+func TestInitWritesWorkingDirectoryConfig(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	changeDirectory(t, root)
+
+	app := New("dev", "test")
+	var output bytes.Buffer
+	app.Writer = &output
+	if err := app.Run([]string{"skill", "init"}); err != nil {
+		t.Fatalf("init returned error: %v\n%s", err, output.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "config.yaml")); err != nil {
+		t.Fatalf("init did not create ./config.yaml: %v", err)
+	}
+}
+
+// customLocalConfig renders a config with one local repository and a chosen
+// target directory, so tests can keep the config outside the working directory.
+func customLocalConfig(target, repository string, names ...string) string {
+	var builder strings.Builder
+	builder.WriteString("dirs:\n  pi: " + target + "\nskills:\n  - repo: " + repository + "\n    provider:\n      type: local\n    skills:\n")
+	for _, name := range names {
+		builder.WriteString("      - name: " + name + "\n")
+	}
+	return builder.String()
+}

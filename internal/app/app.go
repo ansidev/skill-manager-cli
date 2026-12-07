@@ -170,7 +170,7 @@ func applyCommand() *cli.Command {
 			&cli.BoolFlag{Name: "overwrite", Usage: "overwrite existing skills and symlinks"},
 			&cli.StringFlag{Name: "skill-dirs", Usage: "comma-separated skill directories"},
 			&cli.StringFlag{Name: "agents", Aliases: []string{"a"}, Usage: "comma-separated configured agent names"},
-			&cli.StringFlag{Name: "config", Aliases: []string{"c"}, Usage: "path to the config file (default: config.yaml in the current directory)"},
+			&cli.StringFlag{Name: "config", Aliases: []string{"c"}, Usage: "Path to the config file (default: config.yaml in the current directory)"},
 		},
 		Action: apply,
 	}

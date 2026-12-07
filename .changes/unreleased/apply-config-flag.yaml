@@ -1,0 +1,2 @@
+kind: feat
+body: add --config and -c to apply for reading a custom config file
