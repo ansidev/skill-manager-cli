@@ -64,6 +64,23 @@ func LinkSkill(storePath, linkPath string, overwrite ...bool) (bool, error) {
 	return true, nil
 }
 
+// ManagedLink reports whether linkPath is a symlink resolving to storePath. It
+// never mutates the filesystem and reports false for missing paths, regular
+// files, and symlinks pointing somewhere else.
+func ManagedLink(storePath, linkPath string) (bool, error) {
+	info, err := os.Lstat(linkPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect link destination: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return false, nil
+	}
+	return linkPointsTo(linkPath, storePath)
+}
+
 func linkPointsTo(linkPath, storePath string) (bool, error) {
 	target, err := os.Readlink(linkPath)
 	if err != nil {

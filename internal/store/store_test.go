@@ -343,3 +343,53 @@ func TestRemoveSkillRemovesStoreAndIgnoresMissingPath(t *testing.T) {
 		t.Fatalf("RemoveSkill() on missing path error = %v", err)
 	}
 }
+
+func TestManagedLinkDetectsOnlyLinksToStore(t *testing.T) {
+	root := t.TempDir()
+	storePath := writeSkill(t, root, "store/example", map[string]string{"SKILL.md": "# Example\n"})
+	link := filepath.Join(root, "target", "example")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(storePath, link); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := ManagedLink(storePath, link)
+	if err != nil {
+		t.Fatalf("ManagedLink() error = %v", err)
+	}
+	if !managed {
+		t.Fatal("ManagedLink() = false, want true for a link into the store")
+	}
+}
+
+func TestManagedLinkRejectsForeignAndMissingPaths(t *testing.T) {
+	root := t.TempDir()
+	storePath := writeSkill(t, root, "store/example", map[string]string{"SKILL.md": "# Example\n"})
+	other := writeSkill(t, root, "other/example", map[string]string{"SKILL.md": "# Other\n"})
+	link := filepath.Join(root, "target", "example")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"foreign symlink": link,
+		"missing path":    filepath.Join(root, "target", "absent"),
+		"regular file":    filepath.Join(root, "target", "file"),
+	} {
+		if name == "regular file" {
+			if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		managed, err := ManagedLink(storePath, path)
+		if err != nil {
+			t.Fatalf("%s: ManagedLink() error = %v", name, err)
+		}
+		if managed {
+			t.Errorf("%s: ManagedLink() = true, want false", name)
+		}
+	}
+}

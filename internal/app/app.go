@@ -71,10 +71,13 @@ type operationOutcome struct {
 	Source       string
 	Path         string
 	Targets      []string
+	Mode         string
+	ModeSource   string
 	DryRun       bool
 	Err          error
 	CreatedLinks []string
 	DeletedLinks []string
+	StaleLinks   []string
 }
 
 type applyRepository struct {
@@ -171,6 +174,8 @@ func applyCommand() *cli.Command {
 			&cli.StringFlag{Name: "skill-dirs", Usage: "comma-separated skill directories"},
 			&cli.StringFlag{Name: "agents", Aliases: []string{"a"}, Usage: "comma-separated configured agent names"},
 			&cli.StringFlag{Name: "config", Aliases: []string{"c"}, Usage: "Path to the config file (default: config.yaml in the current directory)"},
+			&cli.StringFlag{Name: "install-mode", Usage: "install target mode: universal-only or agent-specific"},
+			&cli.BoolFlag{Name: "prune", Usage: "remove managed symlinks left in directories the effective mode excludes"},
 		},
 		Action: apply,
 	}
@@ -195,9 +200,12 @@ func apply(c *cli.Context) error {
 		printSkillConflicts(commandWriter(c), conflicts)
 		return fmt.Errorf("apply failed due to %d conflicting skill(s)", len(conflicts))
 	}
-	targets, err := targetdirs.Resolve(c.String("skill-dirs"), c.String("agents"), cfg)
+	mode, modeSource, err := resolveRunTargets(c.String("skill-dirs"), c.String("agents"), c.String("install-mode"), cfg)
 	if err != nil {
 		return err
+	}
+	if c.Bool("dry-run") {
+		printModeLine(commandWriter(c), mode, modeSource)
 	}
 	printApplyPlan(c.App.Writer, cfg)
 	if !c.Bool("yes") && !confirmApply(c.App.Reader, c.App.Writer) {
@@ -282,7 +290,9 @@ func apply(c *cli.Context) error {
 					Repository: repository.Repo,
 					Source:     prepared.sourceLocation,
 					Path:       config.JoinBase(entry.BasePath, entry.Name),
-					Targets:    targets,
+					Targets:    nil,
+					Mode:       string(mode),
+					ModeSource: modeSource,
 					DryRun:     c.Bool("dry-run"),
 					Err:        obtainErr,
 				})
@@ -299,7 +309,9 @@ func apply(c *cli.Context) error {
 				Repository: repository.Repo,
 				Source:     prepared.sourceLocation,
 				Path:       config.JoinBase(failure.Entry.BasePath, failure.Entry.Name),
-				Targets:    targets,
+				Targets:    nil,
+				Mode:       string(mode),
+				ModeSource: modeSource,
 				DryRun:     c.Bool("dry-run"),
 				Err:        failure.Err,
 			})
@@ -379,7 +391,12 @@ func apply(c *cli.Context) error {
 
 	// Phase 3: perform the operations that are free of conflicts.
 	for _, item := range pending {
-		if reason, conflicted := conflictByName[item.skill.Entry.Name]; conflicted {
+		plan, planErr := planForSkill(c.String("skill-dirs"), c.String("agents"), item.skill.Entry, cfg, c.String("install-mode"))
+		if reason, conflicted := conflictByName[item.skill.Entry.Name]; conflicted || planErr != nil {
+			err := planErr
+			if conflicted {
+				err = errors.New(reason)
+			}
 			appendOutcome(operationOutcome{
 				Operation:  "apply",
 				Skill:      item.skill.Entry.Name,
@@ -388,13 +405,15 @@ func apply(c *cli.Context) error {
 				Repository: item.repository,
 				Source:     item.sourceLocation,
 				Path:       item.inRepoPath,
-				Targets:    targets,
+				Targets:    plan.Dirs,
+				Mode:       string(mode),
+				ModeSource: modeSource,
 				DryRun:     c.Bool("dry-run"),
-				Err:        errors.New(reason),
+				Err:        err,
 			})
 			continue
 		}
-		outcome, _ := applySkill(logger, c, storeRoot, targets, item.repository, item.sourceLocation, item.inRepoPath, item.skill, progress, nil)
+		outcome, _ := applySkill(logger, c, cfg, storeRoot, plan, item.repository, item.sourceLocation, item.inRepoPath, item.skill, progress, nil)
 		appendOutcome(outcome)
 	}
 
@@ -408,7 +427,8 @@ func apply(c *cli.Context) error {
 				Action:     actionFailed,
 				Repository: repositories[i].repository.Repo,
 				Source:     repositories[i].sourceLocation,
-				Targets:    targets,
+				Mode:       string(mode),
+				ModeSource: modeSource,
 				DryRun:     c.Bool("dry-run"),
 				Err:        fmt.Errorf("clean workspace: %w", err),
 			})
@@ -479,7 +499,8 @@ func obtainRepositories(resolver *source.Resolver, repositories []applyRepositor
 	workers.Wait()
 }
 
-func applySkill(logger *slog.Logger, c *cli.Context, storeRoot string, targets []string, repository, sourceLocation, inRepoPath string, skill source.ResolvedSkill, progress *taskProgress, after *mpb.Bar) (operationOutcome, *mpb.Bar) {
+func applySkill(logger *slog.Logger, c *cli.Context, cfg *config.Config, storeRoot string, plan targetdirs.Plan, repository, sourceLocation, inRepoPath string, skill source.ResolvedSkill, progress *taskProgress, after *mpb.Bar) (operationOutcome, *mpb.Bar) {
+	targets := plan.Dirs
 	outcome := operationOutcome{
 		Operation:  "apply",
 		Skill:      skill.Entry.Name,
@@ -488,6 +509,8 @@ func applySkill(logger *slog.Logger, c *cli.Context, storeRoot string, targets [
 		Source:     sourceLocation,
 		Path:       inRepoPath,
 		Targets:    targets,
+		Mode:       string(plan.Mode),
+		ModeSource: plan.ModeSource,
 		DryRun:     c.Bool("dry-run"),
 	}
 	if !validSkillName(skill.Entry.Name) {
@@ -513,11 +536,18 @@ func applySkill(logger *slog.Logger, c *cli.Context, storeRoot string, targets [
 	if outcome.DryRun {
 		outcome.Action = actionForState(skill.Entry.State)
 		logger.Info("dry-run: planned skill operation", "skill", skill.Entry.Name, "action", outcome.Action, "targets", strings.Join(targets, ","))
+		stale, _, err := reconcileExcludedLinks(storeRoot, skill.Entry.Name, cfg, plan, false)
+		if err != nil {
+			outcome.Action = actionFailed
+			outcome.Err = err
+			return outcome, after
+		}
+		outcome.StaleLinks = stale
 		return outcome, after
 	}
 	if skill.Entry.State == "uninstalled" {
 		uninstallBar := progress.add("Uninstall skill: "+skill.Entry.Name, after)
-		outcome.Action, outcome.Err = removeSkill(logger, storePath, skill.Entry.Name, targets, &outcome)
+		outcome.Action, outcome.Err = removeSkill(logger, storePath, skill.Entry.Name, targets, &outcome, c.Bool("prune"))
 		completeTask(uninstallBar)
 		return outcome, uninstallBar
 	}
@@ -544,6 +574,14 @@ func applySkill(logger *slog.Logger, c *cli.Context, storeRoot string, targets [
 		outcome.Err = err
 		return outcome, lastBar
 	}
+	stale, pruned, err := reconcileExcludedLinks(storeRoot, skill.Entry.Name, cfg, plan, c.Bool("prune"))
+	if err != nil {
+		outcome.Action = actionFailed
+		outcome.Err = err
+		return outcome, lastBar
+	}
+	outcome.StaleLinks = stale
+	outcome.DeletedLinks = append(outcome.DeletedLinks, pruned...)
 	if storeChanged || linkChanged {
 		outcome.Action = actionInstalled
 	} else {
@@ -742,10 +780,12 @@ type commandOptions struct {
 	skillBasePath   string
 	skillDirs       string
 	agents          string
+	installMode     string
 	assumeYes       bool
 	debug           bool
 	dryRun          bool
 	overwrite       bool
+	prune           bool
 }
 
 func directCommandFlags(overwrite bool) []cli.Flag {
@@ -757,6 +797,8 @@ func directCommandFlags(overwrite bool) []cli.Flag {
 		&cli.StringFlag{Name: "skill-base-path", Usage: "Path to skills in the repository"},
 		&cli.StringFlag{Name: "skill-dirs", Usage: "Comma-separated target skill directories"},
 		&cli.StringFlag{Name: "agents", Aliases: []string{"a"}, Usage: "Comma-separated configured agent names"},
+		&cli.StringFlag{Name: "install-mode", Usage: "Install target mode: universal-only or agent-specific"},
+		&cli.BoolFlag{Name: "prune", Usage: "Remove managed symlinks left in directories the effective mode excludes"},
 		&cli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "Skip confirmation"},
 		&cli.BoolFlag{Name: "debug", Aliases: []string{"d"}, Usage: "Emit debug logs"},
 		&cli.BoolFlag{Name: "dry-run", Usage: "Report changes without modifying files"},
@@ -776,10 +818,12 @@ func optionsFromContext(c *cli.Context) commandOptions {
 		skillBasePath:   c.String("skill-base-path"),
 		skillDirs:       c.String("skill-dirs"),
 		agents:          c.String("agents"),
+		installMode:     c.String("install-mode"),
 		assumeYes:       c.Bool("yes"),
 		debug:           c.Bool("debug"),
 		dryRun:          c.Bool("dry-run"),
 		overwrite:       c.Bool("overwrite"),
+		prune:           c.Bool("prune"),
 	}
 }
 
@@ -795,12 +839,12 @@ func install(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	targets, err := targetdirs.Resolve(opts.skillDirs, opts.agents, cfg)
+	mode, modeSource, err := resolveRunTargets(opts.skillDirs, opts.agents, opts.installMode, cfg)
 	if err != nil {
 		return err
 	}
-	if len(targets) == 0 {
-		return errors.New("at least one target skill directory is required (use --skill-dirs or configure dirs)")
+	if opts.dryRun {
+		printModeLine(commandWriter(c), mode, modeSource)
 	}
 
 	var outcomes []operationOutcome
@@ -834,7 +878,8 @@ func install(c *cli.Context) error {
 	if err != nil {
 		progress.wait()
 		for _, entry := range entries {
-			outcomes = append(outcomes, operationOutcome{Operation: "install", Skill: entry.Name, State: "installed", Action: actionFailed, Repository: repository.Repo, Source: sourceLocation, Path: config.JoinBase(entry.BasePath, entry.Name), Targets: targets, DryRun: opts.dryRun, Err: err})
+			plan, _ := planForSkill(opts.skillDirs, opts.agents, entry, cfg, opts.installMode)
+			outcomes = append(outcomes, operationOutcome{Operation: "install", Skill: entry.Name, State: "installed", Action: actionFailed, Repository: repository.Repo, Source: sourceLocation, Path: config.JoinBase(entry.BasePath, entry.Name), Targets: plan.Dirs, Mode: string(mode), ModeSource: modeSource, DryRun: opts.dryRun, Err: err})
 		}
 		logSummary(commandWriter(c), "install", outcomes)
 		return err
@@ -845,6 +890,7 @@ func install(c *cli.Context) error {
 		return fmt.Errorf("no skills selected for %q", repository.Repo)
 	}
 	for _, failure := range resolution.Failures {
+		plan, _ := planForSkill(opts.skillDirs, opts.agents, failure.Entry, cfg, opts.installMode)
 		outcomes = append(outcomes, operationOutcome{
 			Operation:  "install",
 			Skill:      failure.Entry.Name,
@@ -852,7 +898,9 @@ func install(c *cli.Context) error {
 			Repository: repository.Repo,
 			Source:     sourceLocation,
 			Path:       config.JoinBase(failure.Entry.BasePath, failure.Entry.Name),
-			Targets:    targets,
+			Targets:    plan.Dirs,
+			Mode:       string(mode),
+			ModeSource: modeSource,
 			DryRun:     opts.dryRun,
 			Err:        failure.Err,
 		})
@@ -888,7 +936,12 @@ func install(c *cli.Context) error {
 			outcomes = append(outcomes, operationOutcome{Operation: "install", Skill: name, Repository: repository.Repo, Action: actionFailed, Err: fmt.Errorf("conflicting source paths for skill %q", name)})
 			continue
 		}
-		outcome, nextBar := installSkill(logger, opts, storeRoot, targets, repository.Repo, sourceLocation, relativeRepositoryPath(workspace.Path, resolved.Path), resolved, progress, lastBar)
+		plan, err := planForSkill(opts.skillDirs, opts.agents, resolved.Entry, cfg, opts.installMode)
+		if err != nil {
+			outcomes = append(outcomes, operationOutcome{Operation: "install", Skill: name, State: "installed", Repository: repository.Repo, Source: sourceLocation, Path: relativeRepositoryPath(workspace.Path, resolved.Path), Action: actionFailed, Mode: string(mode), ModeSource: modeSource, DryRun: opts.dryRun, Err: err})
+			continue
+		}
+		outcome, nextBar := installSkill(logger, opts, cfg, storeRoot, plan, repository.Repo, sourceLocation, relativeRepositoryPath(workspace.Path, resolved.Path), resolved, progress, lastBar)
 		lastBar = nextBar
 		outcomes = append(outcomes, outcome)
 	}
@@ -901,7 +954,8 @@ func install(c *cli.Context) error {
 	return nil
 }
 
-func installSkill(logger *slog.Logger, opts commandOptions, storeRoot string, targets []string, repository, sourceLocation, inRepoPath string, resolved source.ResolvedSkill, progress *taskProgress, after *mpb.Bar) (operationOutcome, *mpb.Bar) {
+func installSkill(logger *slog.Logger, opts commandOptions, cfg *config.Config, storeRoot string, plan targetdirs.Plan, repository, sourceLocation, inRepoPath string, resolved source.ResolvedSkill, progress *taskProgress, after *mpb.Bar) (operationOutcome, *mpb.Bar) {
+	targets := plan.Dirs
 	outcome := operationOutcome{
 		Operation:  "install",
 		Skill:      resolved.Entry.Name,
@@ -910,6 +964,8 @@ func installSkill(logger *slog.Logger, opts commandOptions, storeRoot string, ta
 		Source:     sourceLocation,
 		Path:       inRepoPath,
 		Targets:    targets,
+		Mode:       string(plan.Mode),
+		ModeSource: plan.ModeSource,
 		DryRun:     opts.dryRun,
 	}
 	storePath := filepath.Join(storeRoot, resolved.Entry.Name)
@@ -925,6 +981,13 @@ func installSkill(logger *slog.Logger, opts commandOptions, storeRoot string, ta
 		for _, target := range targets {
 			logger.Info("dry-run: would link skill", "skill", resolved.Entry.Name, "target", filepath.Join(target, resolved.Entry.Name))
 		}
+		stale, _, err := reconcileExcludedLinks(storeRoot, resolved.Entry.Name, cfg, plan, false)
+		if err != nil {
+			outcome.Action = actionFailed
+			outcome.Err = fmt.Errorf("inspect excluded links for %q: %w", resolved.Entry.Name, err)
+			return outcome, after
+		}
+		outcome.StaleLinks = stale
 		return outcome, after
 	}
 	installBar := progress.add("Install skill: "+resolved.Entry.Name, after)
@@ -951,6 +1014,14 @@ func installSkill(logger *slog.Logger, opts commandOptions, storeRoot string, ta
 		outcome.Err = fmt.Errorf("link skill %q: %w", resolved.Entry.Name, err)
 		return outcome, lastBar
 	}
+	stale, pruned, err := reconcileExcludedLinks(storeRoot, resolved.Entry.Name, cfg, plan, opts.prune)
+	if err != nil {
+		outcome.Action = actionFailed
+		outcome.Err = fmt.Errorf("inspect excluded links for %q: %w", resolved.Entry.Name, err)
+		return outcome, lastBar
+	}
+	outcome.StaleLinks = stale
+	outcome.DeletedLinks = append(outcome.DeletedLinks, pruned...)
 	if storeChanged || linkChanged {
 		outcome.Action = actionInstalled
 	} else {
@@ -971,12 +1042,16 @@ func uninstall(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	targets, err := targetdirs.Resolve(opts.skillDirs, opts.agents, cfg)
+	mode, modeSource, err := resolveRunTargets(opts.skillDirs, opts.agents, opts.installMode, cfg)
 	if err != nil {
 		return err
 	}
-	if len(targets) == 0 {
-		return errors.New("at least one target skill directory is required (use --skill-dirs or configure dirs)")
+	storeRoot, err := storeRoot()
+	if err != nil {
+		return err
+	}
+	if opts.dryRun {
+		printModeLine(commandWriter(c), mode, modeSource)
 	}
 	var selected []config.SkillEntry
 	var outcomes []operationOutcome
@@ -1031,20 +1106,35 @@ func uninstall(c *cli.Context) error {
 		if err != nil {
 			return err
 		}
+		plan, err := planForSkill(opts.skillDirs, opts.agents, entry, cfg, opts.installMode)
+		if err != nil {
+			outcomes = append(outcomes, operationOutcome{Operation: "uninstall", Skill: entry.Name, Repository: repository.Repo, Action: actionFailed, Mode: string(mode), ModeSource: modeSource, DryRun: opts.dryRun, Err: err})
+			continue
+		}
 		outcome := operationOutcome{
 			Operation: "uninstall", Skill: entry.Name, State: "uninstalled",
 			Repository: repository.Repo, Source: sourceLocation,
-			Targets: targets, DryRun: opts.dryRun,
+			Targets: plan.Dirs, Mode: string(plan.Mode), ModeSource: plan.ModeSource, DryRun: opts.dryRun,
 		}
 		if sourceLocation != "" {
 			outcome.Path = config.JoinBase(entry.BasePath, entry.Name)
 		}
 		if opts.dryRun {
-			logger.Info("dry-run: would unlink skill", "skill", entry.Name, "targets", strings.Join(targets, ","))
+			logger.Info("dry-run: would unlink skill", "skill", entry.Name, "targets", strings.Join(plan.Dirs, ","))
 			logger.Info("dry-run: would remove stored skill", "skill", entry.Name, "store", storePath)
-			outcome.Action = actionUninstalled
+			if len(plan.Dirs) == 0 {
+				logger.Info("dry-run: universal-only mode, no target directories", "skill", entry.Name)
+			}
+			stale, _, err := reconcileExcludedLinks(storeRoot, entry.Name, cfg, plan, false)
+			if err != nil {
+				outcome.Action = actionFailed
+				outcome.Err = err
+			} else {
+				outcome.Action = actionUninstalled
+				outcome.StaleLinks = stale
+			}
 		} else {
-			outcome.Action, outcome.Err = removeSkill(logger, storePath, entry.Name, targets, &outcome)
+			outcome.Action, outcome.Err = removeSkill(logger, storePath, entry.Name, plan.Dirs, &outcome, opts.prune)
 		}
 		outcomes = append(outcomes, outcome)
 	}
@@ -1242,7 +1332,7 @@ func linkTargets(logger *slog.Logger, storeRoot, storePath, skillName string, ta
 	return changedAny, firstErr
 }
 
-func removeSkill(logger *slog.Logger, storePath, skillName string, targets []string, outcome *operationOutcome) (string, error) {
+func removeSkill(logger *slog.Logger, storePath, skillName string, targets []string, outcome *operationOutcome, prune bool) (string, error) {
 	cfg, err := loadOptionalConfig()
 	if err != nil {
 		return actionFailed, err
@@ -1290,8 +1380,21 @@ func removeSkill(logger *slog.Logger, storePath, skillName string, targets []str
 			linked = filepath.Join(abs, linked)
 		}
 		if filepath.Clean(linked) == storeAbs {
-			return actionFailed, fmt.Errorf("configured link %q still references stored skill; include its agent", link)
+			if !prune {
+				outcome.StaleLinks = append(outcome.StaleLinks, link)
+				continue
+			}
+			removed, err := store.UnlinkManagedSkill(storePath, link)
+			if err != nil {
+				return actionFailed, fmt.Errorf("prune excluded link %q: %w", link, err)
+			}
+			if removed {
+				outcome.DeletedLinks = append(outcome.DeletedLinks, link)
+			}
 		}
+	}
+	if len(outcome.StaleLinks) > 0 {
+		return actionFailed, fmt.Errorf("configured link %q still references stored skill; pass --prune to remove it or include its agent", outcome.StaleLinks[0])
 	}
 	removed, err := unlinkTargets(logger, storePath, skillName, targets, outcome)
 	if err != nil {
@@ -1340,6 +1443,82 @@ func unlinkTargets(logger *slog.Logger, storePath, skillName string, targets []s
 	return changedAny, firstErr
 }
 
+// resolveRunTargets validates the effective install target mode for a whole
+// invocation and, under agent-specific mode, that at least one directory is
+// usable before any filesystem change.
+func resolveRunTargets(skillDirs, agents, flagMode string, cfg *config.Config) (targetdirs.Mode, string, error) {
+	mode, source, err := targetdirs.ResolveMode(flagMode, cfg)
+	if err != nil {
+		return "", "", err
+	}
+	if mode == targetdirs.ModeUniversalOnly {
+		return mode, source, nil
+	}
+	if _, err := targetdirs.ResolveFor(skillDirs, agents, nil, cfg, flagMode); err != nil {
+		return "", "", err
+	}
+	return mode, source, nil
+}
+
+// planForSkill resolves one skill's target directories, applying its exclusions.
+func planForSkill(skillDirs, agents string, entry config.SkillEntry, cfg *config.Config, flagMode string) (targetdirs.Plan, error) {
+	return targetdirs.ResolveFor(skillDirs, agents, entry.ExcludedDirs, cfg, flagMode)
+}
+
+// reconcileExcludedLinks finds managed symlinks for skillName in configured
+// directories the plan does not target. Each one is reported, and removed only
+// when prune is requested. User-owned paths are never touched.
+func reconcileExcludedLinks(storeRoot, skillName string, cfg *config.Config, plan targetdirs.Plan, prune bool) (stale, deleted []string, err error) {
+	configured, err := targetdirs.Resolve("", "", cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	targeted := make(map[string]bool, len(plan.Dirs))
+	for _, dir := range plan.Dirs {
+		targeted[filepath.Clean(dir)] = true
+	}
+	storePath := filepath.Join(storeRoot, skillName)
+	for _, dir := range configured {
+		if targeted[filepath.Clean(dir)] {
+			continue
+		}
+		link := filepath.Join(dir, skillName)
+		managed, err := store.ManagedLink(storePath, link)
+		if err != nil {
+			return stale, deleted, err
+		}
+		if !managed {
+			continue
+		}
+		if !prune {
+			stale = append(stale, link)
+			continue
+		}
+		removed, err := store.UnlinkManagedSkill(storePath, link)
+		if err != nil {
+			return stale, deleted, err
+		}
+		if removed {
+			deleted = append(deleted, link)
+		}
+	}
+	return stale, deleted, nil
+}
+
+// printModeLine states the effective mode and where it came from.
+func printModeLine(w io.Writer, mode targetdirs.Mode, source string) {
+	origin := source
+	switch source {
+	case targetdirs.ModeSourceFlag:
+		origin = "from --install-mode"
+	case targetdirs.ModeSourceConfig:
+		origin = "from config.yaml install_mode"
+	case targetdirs.ModeSourceDefault:
+		origin = "default"
+	}
+	_, _ = fmt.Fprintf(w, "Target mode: %s (%s)\n", mode, origin)
+}
+
 func logSummary(writer io.Writer, operation string, outcomes []operationOutcome) int {
 	failed := 0
 	type repositorySummary struct {
@@ -1376,6 +1555,21 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 		}
 		for _, path := range outcome.DeletedLinks {
 			item += "\n        - symlink deleted: " + path
+		}
+		for _, path := range outcome.StaleLinks {
+			item += "\n        - stale symlink (excluded by mode): " + path
+		}
+		if outcome.DryRun {
+			switch {
+			case outcome.Mode == string(targetdirs.ModeUniversalOnly):
+				item += "\n        - no target directories (store copy only)"
+			case len(outcome.Targets) == 0:
+				item += "\n        - no target directories"
+			default:
+				for _, target := range outcome.Targets {
+					item += "\n        - would link: " + filepath.Join(target, name)
+				}
+			}
 		}
 		(*groups)[index].skills = append((*groups)[index].skills, item)
 	}

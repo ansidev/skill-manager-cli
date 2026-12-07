@@ -4,8 +4,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+)
+
+// Install target modes. An empty InstallMode means the backward-compatible
+// default, ModeAgentSpecific behaviour.
+const (
+	// InstallModeUniversalOnly copies skills into the store and creates no
+	// symlink in any configured directory.
+	InstallModeUniversalOnly = "universal-only"
+	// InstallModeAgentSpecific copies skills into the store and links them into
+	// every resolved directory that the skill does not exclude.
+	InstallModeAgentSpecific = "agent-specific"
 )
 
 // Provider describes how a repository is fetched.
@@ -14,12 +27,14 @@ type Provider struct {
 	BaseURL string `yaml:"base_url"`
 }
 
-// SkillEntry names one skill inside a repository, where to find it, and whether
-// it should be installed or uninstalled.
+// SkillEntry names one skill inside a repository, where to find it, whether
+// it should be installed or uninstalled, and which configured directories it
+// must not be linked into.
 type SkillEntry struct {
-	Name     string `yaml:"name"`
-	BasePath string `yaml:"base_path"`
-	State    string `yaml:"state"`
+	Name         string   `yaml:"name"`
+	BasePath     string   `yaml:"base_path"`
+	State        string   `yaml:"state"`
+	ExcludedDirs []string `yaml:"excluded_dirs"`
 }
 
 // Repository is one source of skills: the repo location, how to fetch it, and
@@ -32,8 +47,9 @@ type Repository struct {
 
 // Config is the top-level config.yaml schema.
 type Config struct {
-	Dirs   map[string]string `yaml:"dirs"`
-	Skills []Repository      `yaml:"skills"`
+	InstallMode string            `yaml:"install_mode"`
+	Dirs        map[string]string `yaml:"dirs"`
+	Skills      []Repository      `yaml:"skills"`
 }
 
 // DefaultProvider returns the implicit provider when none is declared.
@@ -64,11 +80,14 @@ func (r Repository) EffectiveProvider() Provider {
 	return *p
 }
 
-// Validate checks provider type/base_url rules and state values, mutating only
-// to fill in nil dirs.
+// Validate checks provider type/base_url rules, state values, the install
+// target mode, and exclusion entry shape, mutating only to fill in nil dirs.
 func Validate(c *Config) error {
 	if c.Dirs == nil {
 		c.Dirs = map[string]string{}
+	}
+	if err := validateInstallMode(c.InstallMode); err != nil {
+		return err
 	}
 	for _, r := range c.Skills {
 		prov := r.EffectiveProvider()
@@ -86,9 +105,50 @@ func Validate(c *Config) error {
 			if st != "installed" && st != "uninstalled" {
 				return fmt.Errorf("repository %q skill %q: invalid state %q (want installed or uninstalled)", r.Repo, s.Name, s.State)
 			}
+			for _, excluded := range s.ExcludedDirs {
+				if strings.TrimSpace(excluded) == "" {
+					return fmt.Errorf("repository %q skill %q: excluded_dirs contains an empty entry", r.Repo, s.Name)
+				}
+			}
 		}
 	}
 	return nil
+}
+
+func validateInstallMode(mode string) error {
+	switch strings.TrimSpace(mode) {
+	case "", InstallModeUniversalOnly, InstallModeAgentSpecific:
+		return nil
+	}
+	return fmt.Errorf("invalid install_mode %q (want %q or %q)", mode, InstallModeUniversalOnly, InstallModeAgentSpecific)
+}
+
+// ValidateTargetGraph checks rules that need both the directory map and the
+// skill entries. Callers that build a synthetic config without dirs (direct
+// skill selection validation) must not call it: an exclusion can only be
+// judged against a real user configuration.
+func ValidateTargetGraph(c *Config) error {
+	known := sortedDirs(c.Dirs)
+	for _, r := range c.Skills {
+		for _, s := range r.Skills {
+			for _, excluded := range s.ExcludedDirs {
+				excluded = strings.TrimSpace(excluded)
+				if _, ok := c.Dirs[excluded]; !ok {
+					return fmt.Errorf("repository %q skill %q: excluded_dirs names unknown agent %q (known: %s)", r.Repo, s.Name, excluded, strings.Join(known, ", "))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func sortedDirs(dirs map[string]string) []string {
+	keys := make([]string, 0, len(dirs))
+	for k := range dirs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Load reads and validates a config.yaml, applying defaults (provider github,
@@ -103,6 +163,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if err := Validate(&c); err != nil {
+		return nil, err
+	}
+	if err := ValidateTargetGraph(&c); err != nil {
 		return nil, err
 	}
 	for i := range c.Skills {
@@ -120,6 +183,15 @@ func Load(path string) (*Config, error) {
 // ExampleConfig returns a commented example demonstrating the full schema.
 func ExampleConfig() string {
 	return `# skill-manager-cli config
+#
+# install_mode: where a stored skill is linked.
+#   universal-only  - copy into the store only; create no symlink in any dir.
+#                     Agents that already read the store see the skill once.
+#   agent-specific  - copy into the store and link into every configured dir
+#                     below, minus any per-skill excluded_dirs (default).
+# Omit the key to keep the agent-specific default.
+# See docs/install-target-mode.md for the duplicate-discovery problem and --prune.
+#install_mode: universal-only
 #
 # dirs: agent identifier -> that agent's skill directory.
 dirs:
@@ -140,6 +212,8 @@ skills:
       - name: "*"          # every immediate subdirectory of base_path
         base_path: skills  # default: skills
         state: installed   # default: installed; use "uninstalled" to remove
+        # excluded_dirs:   # agent identifiers above that must not receive a
+        #   - pi           # symlink for this skill (agent-specific mode only)
 
   # Local repository, install two named skills:
   - repo: /path/to/repo
