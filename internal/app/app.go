@@ -170,6 +170,7 @@ func applyCommand() *cli.Command {
 			&cli.BoolFlag{Name: "overwrite", Usage: "overwrite existing skills and symlinks"},
 			&cli.StringFlag{Name: "skill-dirs", Usage: "comma-separated skill directories"},
 			&cli.StringFlag{Name: "agents", Aliases: []string{"a"}, Usage: "comma-separated configured agent names"},
+			&cli.StringFlag{Name: "config", Aliases: []string{"c"}, Usage: "path to the config file (default: config.yaml in the current directory)"},
 		},
 		Action: apply,
 	}
@@ -178,9 +179,13 @@ func applyCommand() *cli.Command {
 func apply(c *cli.Context) error {
 	logger := commandLogger(c, c.Bool("debug"))
 	logger.Info("starting apply")
-	cfg, err := config.Load("config.yaml")
+	configPath, err := applyConfigPath(c)
 	if err != nil {
-		return fmt.Errorf("load config.yaml: %w", err)
+		return err
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return fmt.Errorf("load config %s: %w", configPath, err)
 	}
 	// Fail fast on configuration-detectable state conflicts: without a
 	// wildcard entry the effective names and states are known from the
@@ -1049,6 +1054,20 @@ func uninstall(c *cli.Context) error {
 	}
 	logger.Info("finished uninstall")
 	return nil
+}
+
+// applyConfigPath returns the configuration path for apply: the default
+// config.yaml when the flag is absent, otherwise the resolved --config value.
+// A flag that is present but blank is rejected rather than treated as absent.
+func applyConfigPath(c *cli.Context) (string, error) {
+	if !c.IsSet("config") {
+		return defaultConfigPath, nil
+	}
+	path, err := config.ResolvePath(c.String("config"))
+	if err != nil {
+		return "", fmt.Errorf("--config: %w", err)
+	}
+	return path, nil
 }
 
 func loadOptionalConfig() (*config.Config, error) {
