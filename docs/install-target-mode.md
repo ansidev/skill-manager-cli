@@ -74,13 +74,22 @@ one:
 
 ```
       - demo (installed)
-        - stale symlink (excluded by mode): /Users/me/.pi/agent/skills/demo
+        - stale symlink (excluded by mode): /Users/me/.pi/agent/skills/demo -> /Users/me/.agents/skills/demo
 ```
 
 Pass `--prune` to remove them in the same run:
 
 ```bash
 skill-manager-cli install -y --prune
+```
+
+Removed links get their own report section instead of appearing as part of the
+install:
+
+```
+Pruned symlinks
+  - Repository: owner/repo
+    - symlink deleted: /Users/me/.pi/agent/skills/demo
 ```
 
 Pruning only removes symlinks that point at the managed store copy for that
@@ -105,6 +114,8 @@ Target mode: agent-specific (from config.yaml install_mode)
 ```
 
 Under `universal-only` it reports `no target directories (store copy only)`.
+`uninstall` renders the same directory list as `would unlink:` lines instead of
+`would link:` ones.
 
 ## Not covered
 

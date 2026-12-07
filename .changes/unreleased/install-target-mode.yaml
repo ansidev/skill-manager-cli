@@ -1,0 +1,2 @@
+kind: feat
+body: add install_mode with universal-only and agent-specific targets, per-skill excluded_dirs, and --install-mode/--prune flags

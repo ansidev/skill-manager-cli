@@ -61,9 +61,9 @@
 
 - [x] 3.3 Make uninstall honor the plan and report links the mode excludes
   - Build the same plan as install for each skill being removed.
-  - Under `universal-only`, remove the stored skill without requiring or reporting a link.
+  - Under `universal-only`, remove the stored skill without requiring a link; a managed link left by an earlier mode is reported per 4.2 and keeps the stored copy until `--prune` removes it.
   - Under `agent-specific`, remove links only from the planned directories, and report any managed link found in an excluded directory instead of claiming a clean removal.
-  - Observable completion: after a mode switch, uninstalling reports the leftover link path and removes the store copy; the leftover link is still present until pruning is requested.
+  - Observable completion: after a mode switch, uninstalling reports the leftover link path and its destination and keeps the store copy; rerunning with `--prune` removes both.
   - _Boundary: app_
   - _Depends: 2.2, 3.1_
   - _Requirements: 1.5, 4.1, 4.2_
@@ -89,7 +89,7 @@
   - _Requirements: 6.1, 6.2, 6.3, 5.4_
 
 - [x] 4.2 Detect stale links, report them, and prune only on request
-  - After an install or uninstall, inspect every configured directory outside the skill's plan for a symlink resolving to that skill's store path.
+  - After an install or uninstall, inspect every configured directory outside the skill's plan for a symlink resolving to that skill's store path, using the configuration the invocation actually loaded (including `apply --config`).
   - Report each one with its full destination path in the summary, under a clearly labelled stale-link entry.
   - Remove them only when pruning is requested, reporting each removal as a deleted link; never remove a user-owned path that is not a managed symlink.
   - Under a dry run, list what pruning would remove without removing it.

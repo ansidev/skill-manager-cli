@@ -14,7 +14,7 @@ A CLI user who manages skills across several coding agents has a canonical store
 
 1.4 When `install_mode` is declared in `config.yaml`, the CLI shall accept only the values `universal-only` and `agent-specific`.
 
-1.5 When the effective mode is `universal-only`, `uninstall` shall remove the stored skill and shall not require or report a symlink in any configured directory.
+1.5 When the effective mode is `universal-only`, `uninstall` shall remove the stored skill without creating or requiring a symlink in any configured directory. A managed symlink left in a configured directory by an earlier mode falls under 4.2: it is reported, and the stored copy is kept until `--prune` removes the link, so a reported link never dangles.
 
 ## 2. Per-command mode override
 

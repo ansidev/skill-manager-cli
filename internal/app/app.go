@@ -77,7 +77,14 @@ type operationOutcome struct {
 	Err          error
 	CreatedLinks []string
 	DeletedLinks []string
-	StaleLinks   []string
+	StaleLinks   []staleLink
+}
+
+// staleLink is a managed symlink left in a directory the effective plan does
+// not target, together with the stored copy it points at.
+type staleLink struct {
+	Link        string
+	Destination string
 }
 
 type applyRepository struct {
@@ -547,7 +554,7 @@ func applySkill(logger *slog.Logger, c *cli.Context, cfg *config.Config, storeRo
 	}
 	if skill.Entry.State == "uninstalled" {
 		uninstallBar := progress.add("Uninstall skill: "+skill.Entry.Name, after)
-		outcome.Action, outcome.Err = removeSkill(logger, storePath, skill.Entry.Name, targets, &outcome, c.Bool("prune"))
+		outcome.Action, outcome.Err = removeSkill(logger, storeRoot, storePath, skill.Entry.Name, cfg, plan, &outcome, c.Bool("prune"))
 		completeTask(uninstallBar)
 		return outcome, uninstallBar
 	}
@@ -1134,7 +1141,7 @@ func uninstall(c *cli.Context) error {
 				outcome.StaleLinks = stale
 			}
 		} else {
-			outcome.Action, outcome.Err = removeSkill(logger, storePath, entry.Name, plan.Dirs, &outcome, opts.prune)
+			outcome.Action, outcome.Err = removeSkill(logger, storeRoot, storePath, entry.Name, cfg, plan, &outcome, opts.prune)
 		}
 		outcomes = append(outcomes, outcome)
 	}
@@ -1332,71 +1339,21 @@ func linkTargets(logger *slog.Logger, storeRoot, storePath, skillName string, ta
 	return changedAny, firstErr
 }
 
-func removeSkill(logger *slog.Logger, storePath, skillName string, targets []string, outcome *operationOutcome, prune bool) (string, error) {
-	cfg, err := loadOptionalConfig()
+// removeSkill removes one skill's stored copy and its links. Links left in
+// directories outside the plan are reported, and removed only when prune is
+// requested; while one remains the stored copy is kept so the leftover link
+// never dangles.
+func removeSkill(logger *slog.Logger, storeRoot, storePath, skillName string, cfg *config.Config, plan targetdirs.Plan, outcome *operationOutcome, prune bool) (string, error) {
+	stale, pruned, err := reconcileExcludedLinks(storeRoot, skillName, cfg, plan, prune)
 	if err != nil {
 		return actionFailed, err
 	}
-	configured, err := targetdirs.Resolve("", "", cfg)
-	if err != nil {
-		return actionFailed, err
+	outcome.StaleLinks = stale
+	outcome.DeletedLinks = append(outcome.DeletedLinks, pruned...)
+	if len(stale) > 0 {
+		return actionFailed, fmt.Errorf("configured link %q still references stored skill; pass --prune to remove it or include its agent", stale[0].Link)
 	}
-	selected := make(map[string]bool, len(targets))
-	for _, target := range targets {
-		abs, err := filepath.Abs(target)
-		if err != nil {
-			return actionFailed, err
-		}
-		selected[abs] = true
-	}
-	storeAbs, err := filepath.Abs(storePath)
-	if err != nil {
-		return actionFailed, err
-	}
-	for _, target := range configured {
-		abs, err := filepath.Abs(target)
-		if err != nil {
-			return actionFailed, err
-		}
-		if selected[abs] {
-			continue
-		}
-		link := filepath.Join(abs, skillName)
-		info, err := os.Lstat(link)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return actionFailed, fmt.Errorf("inspect configured path %q: %w", link, err)
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			continue
-		}
-		linked, err := os.Readlink(link)
-		if err != nil {
-			return actionFailed, fmt.Errorf("read configured link %q: %w", link, err)
-		}
-		if !filepath.IsAbs(linked) {
-			linked = filepath.Join(abs, linked)
-		}
-		if filepath.Clean(linked) == storeAbs {
-			if !prune {
-				outcome.StaleLinks = append(outcome.StaleLinks, link)
-				continue
-			}
-			removed, err := store.UnlinkManagedSkill(storePath, link)
-			if err != nil {
-				return actionFailed, fmt.Errorf("prune excluded link %q: %w", link, err)
-			}
-			if removed {
-				outcome.DeletedLinks = append(outcome.DeletedLinks, link)
-			}
-		}
-	}
-	if len(outcome.StaleLinks) > 0 {
-		return actionFailed, fmt.Errorf("configured link %q still references stored skill; pass --prune to remove it or include its agent", outcome.StaleLinks[0])
-	}
-	removed, err := unlinkTargets(logger, storePath, skillName, targets, outcome)
+	removed, err := unlinkTargets(logger, storePath, skillName, plan.Dirs, outcome)
 	if err != nil {
 		return actionFailed, err
 	}
@@ -1452,6 +1409,11 @@ func resolveRunTargets(skillDirs, agents, flagMode string, cfg *config.Config) (
 		return "", "", err
 	}
 	if mode == targetdirs.ModeUniversalOnly {
+		// No link is created, but a typo in --agents or --skill-dirs must still
+		// fail instead of being silently ignored.
+		if _, err := targetdirs.Resolve(skillDirs, agents, cfg); err != nil {
+			return "", "", err
+		}
 		return mode, source, nil
 	}
 	if _, err := targetdirs.ResolveFor(skillDirs, agents, nil, cfg, flagMode); err != nil {
@@ -1468,7 +1430,7 @@ func planForSkill(skillDirs, agents string, entry config.SkillEntry, cfg *config
 // reconcileExcludedLinks finds managed symlinks for skillName in configured
 // directories the plan does not target. Each one is reported, and removed only
 // when prune is requested. User-owned paths are never touched.
-func reconcileExcludedLinks(storeRoot, skillName string, cfg *config.Config, plan targetdirs.Plan, prune bool) (stale, deleted []string, err error) {
+func reconcileExcludedLinks(storeRoot, skillName string, cfg *config.Config, plan targetdirs.Plan, prune bool) (stale []staleLink, deleted []string, err error) {
 	configured, err := targetdirs.Resolve("", "", cfg)
 	if err != nil {
 		return nil, nil, err
@@ -1491,7 +1453,7 @@ func reconcileExcludedLinks(storeRoot, skillName string, cfg *config.Config, pla
 			continue
 		}
 		if !prune {
-			stale = append(stale, link)
+			stale = append(stale, staleLink{Link: link, Destination: filepath.Clean(storePath)})
 			continue
 		}
 		removed, err := store.UnlinkManagedSkill(storePath, link)
@@ -1525,22 +1487,21 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 		name   string
 		skills []string
 	}
-	addOutcome := func(groups *[]repositorySummary, outcome operationOutcome) {
+	groupIndex := func(groups *[]repositorySummary, name string) int {
+		for i := range *groups {
+			if (*groups)[i].name == name {
+				return i
+			}
+		}
+		*groups = append(*groups, repositorySummary{name: name})
+		return len(*groups) - 1
+	}
+	addOutcome := func(groups, pruned *[]repositorySummary, outcome operationOutcome, uninstall bool) {
 		repository := outcome.Repository
 		if repository == "" {
 			repository = "local store"
 		}
-		index := -1
-		for i := range *groups {
-			if (*groups)[i].name == repository {
-				index = i
-				break
-			}
-		}
-		if index == -1 {
-			*groups = append(*groups, repositorySummary{name: repository})
-			index = len(*groups) - 1
-		}
+		index := groupIndex(groups, repository)
 		name := outcome.Skill
 		if name == "" {
 			name = "repository operation"
@@ -1553,13 +1514,29 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 		for _, path := range outcome.CreatedLinks {
 			item += "\n        - symlink created: " + path
 		}
-		for _, path := range outcome.DeletedLinks {
+		deletions := outcome.DeletedLinks
+		if !uninstall {
+			// Links deleted while installing come from pruning an earlier mode's
+			// links; they belong to their own report section, not to the install.
+			if len(deletions) > 0 {
+				pruneIndex := groupIndex(pruned, repository)
+				for _, path := range deletions {
+					(*pruned)[pruneIndex].skills = append((*pruned)[pruneIndex].skills, "symlink deleted: "+path)
+				}
+			}
+			deletions = nil
+		}
+		for _, path := range deletions {
 			item += "\n        - symlink deleted: " + path
 		}
-		for _, path := range outcome.StaleLinks {
-			item += "\n        - stale symlink (excluded by mode): " + path
+		for _, link := range outcome.StaleLinks {
+			item += "\n        - stale symlink (excluded by mode): " + link.Link + " -> " + link.Destination
 		}
 		if outcome.DryRun {
+			verb := "link"
+			if uninstall {
+				verb = "unlink"
+			}
 			switch {
 			case outcome.Mode == string(targetdirs.ModeUniversalOnly):
 				item += "\n        - no target directories (store copy only)"
@@ -1567,32 +1544,29 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 				item += "\n        - no target directories"
 			default:
 				for _, target := range outcome.Targets {
-					item += "\n        - would link: " + filepath.Join(target, name)
+					item += "\n        - would " + verb + ": " + filepath.Join(target, name)
 				}
 			}
 		}
 		(*groups)[index].skills = append((*groups)[index].skills, item)
 	}
 
-	var installed, skippedInstalled, uninstalled, skippedUninstalled []repositorySummary
+	var installed, skippedInstalled, uninstalled, skippedUninstalled, pruned []repositorySummary
 	for _, outcome := range outcomes {
 		if outcome.Action == actionFailed {
 			failed++
 		}
 		state := normalizeSkillState(outcome.State)
 		uninstall := operation == "uninstall" || state == "uninstalled"
-		if uninstall {
-			if outcome.Action == actionSkipped {
-				addOutcome(&skippedUninstalled, outcome)
-			} else {
-				addOutcome(&uninstalled, outcome)
-			}
-		} else {
-			if outcome.Action == actionSkipped {
-				addOutcome(&skippedInstalled, outcome)
-			} else {
-				addOutcome(&installed, outcome)
-			}
+		switch {
+		case uninstall && outcome.Action == actionSkipped:
+			addOutcome(&skippedUninstalled, &pruned, outcome, true)
+		case uninstall:
+			addOutcome(&uninstalled, &pruned, outcome, true)
+		case outcome.Action == actionSkipped:
+			addOutcome(&skippedInstalled, &pruned, outcome, false)
+		default:
+			addOutcome(&installed, &pruned, outcome, false)
 		}
 	}
 	printGroup := func(title string, groups []repositorySummary) {
@@ -1607,6 +1581,18 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 			}
 		}
 	}
+	printPruned := func(groups []repositorySummary) {
+		if len(groups) == 0 {
+			return
+		}
+		printHeading(writer, "Pruned symlinks")
+		for _, repository := range groups {
+			_, _ = fmt.Fprintf(writer, "  - Repository: %s\n", repository.name)
+			for _, item := range repository.skills {
+				_, _ = fmt.Fprintf(writer, "    - %s\n", item)
+			}
+		}
+	}
 
 	sections := []struct {
 		title  string
@@ -1618,11 +1604,9 @@ func logSummary(writer io.Writer, operation string, outcomes []operationOutcome)
 		{"Skills to uninstall but skipped (already uninstalled)", skippedUninstalled},
 	}
 	for _, section := range sections {
-		if len(section.groups) == 0 {
-			continue
-		}
 		printGroup(section.title, section.groups)
 	}
+	printPruned(pruned)
 	_, _ = fmt.Fprintf(writer, "Completed %d operation(s); %d failed.\n", len(outcomes), failed)
 	return failed
 }

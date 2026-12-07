@@ -285,3 +285,78 @@ func TestExecutableSkillLifecycle(t *testing.T) {
 		assertPathMissing(t, stored)
 	})
 }
+
+// TestExecutableInstallModes drives the built binary through both install modes
+// and the stale-link lifecycle, including a user-owned path that survives a
+// prune.
+func TestExecutableInstallModes(t *testing.T) {
+	root := t.TempDir()
+	binary := filepath.Join(root, "skill-cli")
+	build := exec.Command("go", "build", "-o", binary, "../..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	repo := filepath.Join(root, "repo")
+	one, two, three := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "three")
+	store := filepath.Join(root, "store")
+	writeFile(t, filepath.Join(repo, "skills", "demo", "SKILL.md"), "# demo\n")
+
+	configPath := filepath.Join(root, "config.yaml")
+	writeConfig := func(mode string, excluded ...string) {
+		t.Helper()
+		block := ""
+		for _, name := range excluded {
+			block += "          - " + name + "\n"
+		}
+		if block != "" {
+			block = "\n        excluded_dirs:\n" + block
+		}
+		writeFile(t, configPath, fmt.Sprintf("install_mode: %s\ndirs:\n  one: %s\n  two: %s\n  three: %s\nskills:\n  - repo: %s\n    provider:\n      type: local\n    skills:\n      - name: demo%s", mode, one, two, three, repo, block))
+	}
+	run := func(wantErr bool, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(binary, args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "HOME="+filepath.Join(root, "home"), "SKILL_MANAGER_STORE_DIR="+store)
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != wantErr {
+			t.Fatalf("%v: err=%v output=%s", args, err, out)
+		}
+		return string(out)
+	}
+	stored := filepath.Join(store, "demo")
+
+	writeConfig("universal-only")
+	output := run(false, "install", "-y")
+	assertFileExists(t, filepath.Join(stored, "SKILL.md"))
+	for _, dir := range []string{one, two, three} {
+		assertPathMissing(t, filepath.Join(dir, "demo"))
+	}
+	assertOutputContains(t, output, "demo (installed)")
+
+	writeConfig("agent-specific")
+	run(false, "install", "-y")
+	for _, dir := range []string{one, two, three} {
+		assertLinkTarget(t, filepath.Join(dir, "demo"), stored)
+	}
+
+	// Replace one link with a user-owned directory: prune must never remove it.
+	if err := os.Remove(filepath.Join(one, "demo")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(one, "demo", "SKILL.md"), "# user owned\n")
+
+	writeConfig("agent-specific", "one", "two")
+	output = run(false, "install", "-y")
+	assertOutputContains(t, output, "stale symlink (excluded by mode): "+filepath.Join(two, "demo")+" -> "+stored)
+	assertLinkTarget(t, filepath.Join(two, "demo"), stored)
+
+	output = run(false, "install", "-y", "--prune")
+	assertOutputContains(t, output, "Pruned symlinks", "symlink deleted: "+filepath.Join(two, "demo"))
+	if strings.Index(output, "symlink deleted: ") < strings.Index(output, "Pruned symlinks") {
+		t.Errorf("pruned link reported inside the install section:\n%s", output)
+	}
+	assertPathMissing(t, filepath.Join(two, "demo"))
+	assertFileExists(t, filepath.Join(one, "demo", "SKILL.md"))
+	assertLinkTarget(t, filepath.Join(three, "demo"), stored)
+}

@@ -49,6 +49,13 @@ func newModeFixture(t *testing.T) modeFixture {
 // skill optionally excludes directories.
 func (f modeFixture) writeConfig(t *testing.T, mode string, excluded []string) {
 	t.Helper()
+	f.writeConfigAt(t, filepath.Join(".", "config.yaml"), mode, excluded, "")
+}
+
+// writeConfigAt writes the same fixture to an arbitrary path so a command can
+// read it through --config instead of the default config.yaml.
+func (f modeFixture) writeConfigAt(t *testing.T, path, mode string, excluded []string, state string) {
+	t.Helper()
 	modeLine := ""
 	if mode != "" {
 		modeLine = "install_mode: " + mode + "\n"
@@ -60,8 +67,12 @@ func (f modeFixture) writeConfig(t *testing.T, mode string, excluded []string) {
 			excludedBlock += "          - " + name + "\n"
 		}
 	}
-	contents := fmt.Sprintf("%sdirs:\n  pi: %s\n  claude: %s\nskills:\n  - repo: %s\n    provider:\n      type: local\n    skills:\n      - name: demo%s", modeLine, f.pi, f.claude, f.repo, excludedBlock)
-	writeFile(t, filepath.Join(".", "config.yaml"), contents)
+	stateLine := ""
+	if state != "" {
+		stateLine = "\n        state: " + state
+	}
+	contents := fmt.Sprintf("%sdirs:\n  pi: %s\n  claude: %s\nskills:\n  - repo: %s\n    provider:\n      type: local\n    skills:\n      - name: demo%s%s", modeLine, f.pi, f.claude, f.repo, stateLine, excludedBlock)
+	writeFile(t, path, contents)
 }
 
 func (f modeFixture) storePath() string {
@@ -233,6 +244,7 @@ func TestReinstallPruneRemovesStaleLink(t *testing.T) {
 	assertPathMissing(t, filepath.Join(fixture.pi, "demo"))
 	assertLinkTarget(t, filepath.Join(fixture.claude, "demo"), fixture.storePath())
 	assertOutputContains(t, output, "symlink deleted: "+filepath.Join(fixture.pi, "demo"))
+	assertOutsideInstalledSection(t, output, "symlink deleted: "+filepath.Join(fixture.pi, "demo"))
 }
 
 func TestPrunePreservesUserOwnedPath(t *testing.T) {
@@ -270,6 +282,9 @@ func TestUninstallUniversalOnlyRemovesOnlyStore(t *testing.T) {
 	assertPathMissing(t, fixture.storePath())
 	assertPathMissing(t, filepath.Join(fixture.pi, "demo"))
 	assertPathMissing(t, filepath.Join(fixture.claude, "demo"))
+	if strings.Contains(output, "Pruned symlinks") {
+		t.Errorf("uninstall reports its own deletions as pruned links:\n%s", output)
+	}
 }
 
 func TestUninstallReportsLeftoverLinkWithoutPrune(t *testing.T) {
@@ -311,5 +326,189 @@ func TestAgentSpecificRequiresConfiguredDir(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
+	}
+}
+
+func TestUninstallReportsStaleLinkDestination(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "agent-specific", nil)
+	if _, err := runCLI(t, "install", "-y"); err != nil {
+		t.Fatalf("initial install failed: %v", err)
+	}
+
+	output, err := runCLI(t, "uninstall", "-y", "--agents", "pi")
+	if err == nil {
+		t.Fatalf("uninstall leaving a link returned nil error\n%s", output)
+	}
+	assertOutputContains(t, output,
+		"stale symlink (excluded by mode): "+filepath.Join(fixture.claude, "demo")+" -> "+fixture.storePath(),
+	)
+}
+
+func TestUninstallDryRunSaysWouldUnlink(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "agent-specific", nil)
+	if _, err := runCLI(t, "install", "-y"); err != nil {
+		t.Fatalf("initial install failed: %v", err)
+	}
+
+	output, err := runCLI(t, "uninstall", "-y", "--dry-run")
+	if err != nil {
+		t.Fatalf("dry-run uninstall returned error: %v\n%s", err, output)
+	}
+	assertOutputContains(t, output,
+		"Target mode: agent-specific (from config.yaml install_mode)",
+		"would unlink: "+filepath.Join(fixture.pi, "demo"),
+		"would unlink: "+filepath.Join(fixture.claude, "demo"),
+	)
+	if strings.Contains(output, "would link:") {
+		t.Errorf("uninstall dry run reports a link instead of an unlink:\n%s", output)
+	}
+	assertLinkTarget(t, filepath.Join(fixture.pi, "demo"), fixture.storePath())
+	assertFileExists(t, filepath.Join(fixture.storePath(), "SKILL.md"))
+}
+
+func TestApplyCustomConfigUninstallRemovesEveryConfiguredLink(t *testing.T) {
+	fixture := newModeFixture(t)
+	// No config.yaml on purpose: pre-fix, uninstall resolved its exclusion sweep
+	// against the default path and silently left the links behind.
+	alt := "alt-config.yaml"
+	fixture.writeConfigAt(t, alt, "agent-specific", nil, "")
+	if _, err := runCLI(t, "apply", "-c", alt, "-y"); err != nil {
+		t.Fatalf("apply install failed: %v", err)
+	}
+	assertLinkTarget(t, filepath.Join(fixture.pi, "demo"), fixture.storePath())
+	assertLinkTarget(t, filepath.Join(fixture.claude, "demo"), fixture.storePath())
+
+	fixture.writeConfigAt(t, alt, "universal-only", nil, "uninstalled")
+	output, err := runCLI(t, "apply", "-c", alt, "-y", "--prune")
+	if err != nil {
+		t.Fatalf("apply uninstall returned error: %v\n%s", err, output)
+	}
+	assertPathMissing(t, fixture.storePath())
+	assertPathMissing(t, filepath.Join(fixture.pi, "demo"))
+	assertPathMissing(t, filepath.Join(fixture.claude, "demo"))
+}
+
+func TestApplyCustomConfigUninstallWithoutPruneKeepsStore(t *testing.T) {
+	fixture := newModeFixture(t)
+	alt := "alt-config.yaml"
+	fixture.writeConfigAt(t, alt, "agent-specific", nil, "")
+	if _, err := runCLI(t, "apply", "-c", alt, "-y"); err != nil {
+		t.Fatalf("apply install failed: %v", err)
+	}
+
+	fixture.writeConfigAt(t, alt, "universal-only", nil, "uninstalled")
+	output, err := runCLI(t, "apply", "-c", alt, "-y")
+	if err == nil {
+		t.Fatalf("apply uninstall leaving links returned nil error\n%s", output)
+	}
+	assertOutputContains(t, output, "still references stored skill")
+	assertFileExists(t, filepath.Join(fixture.storePath(), "SKILL.md"))
+}
+
+func TestApplyPerSkillExclusionsAcrossRepositories(t *testing.T) {
+	fixture := newModeFixture(t)
+	other := filepath.Join(filepath.Dir(fixture.repo), "repo-other")
+	writeFile(t, filepath.Join(other, "skills", "second", "SKILL.md"), "# second\n")
+	writeFile(t, filepath.Join(".", "config.yaml"), fmt.Sprintf("install_mode: agent-specific\ndirs:\n  pi: %s\n  claude: %s\nskills:\n  - repo: %s\n    provider:\n      type: local\n    skills:\n      - name: demo\n        excluded_dirs:\n          - pi\n  - repo: %s\n    provider:\n      type: local\n    skills:\n      - name: second\n        excluded_dirs:\n          - claude\n", fixture.pi, fixture.claude, fixture.repo, other))
+
+	if _, err := runCLI(t, "apply", "-y"); err != nil {
+		t.Fatalf("apply returned error: %v", err)
+	}
+	assertPathMissing(t, filepath.Join(fixture.pi, "demo"))
+	assertLinkTarget(t, filepath.Join(fixture.claude, "demo"), fixture.storePath())
+	secondStore := filepath.Join(fixture.home, ".agents", "skills", "second")
+	assertLinkTarget(t, filepath.Join(fixture.pi, "second"), secondStore)
+	assertPathMissing(t, filepath.Join(fixture.claude, "second"))
+}
+
+func TestDryRunMatchesRealRunTargets(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "agent-specific", []string{"pi"})
+
+	output, err := runCLI(t, "install", "-y", "--dry-run")
+	if err != nil {
+		t.Fatalf("dry-run returned error: %v\n%s", err, output)
+	}
+	want := filepath.Join(fixture.claude, "demo")
+	assertOutputContains(t, output, "would link: "+want)
+
+	if _, err := runCLI(t, "install", "-y"); err != nil {
+		t.Fatalf("install returned error: %v", err)
+	}
+	assertLinkTarget(t, want, fixture.storePath())
+	assertPathMissing(t, filepath.Join(fixture.pi, "demo"))
+}
+
+func TestDryRunPruneReportsWithoutRemoving(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "agent-specific", nil)
+	if _, err := runCLI(t, "install", "-y"); err != nil {
+		t.Fatalf("initial install failed: %v", err)
+	}
+
+	fixture.writeConfig(t, "agent-specific", []string{"pi"})
+	output, err := runCLI(t, "install", "-y", "--dry-run", "--prune")
+	if err != nil {
+		t.Fatalf("dry-run prune returned error: %v\n%s", err, output)
+	}
+	assertOutputContains(t, output, "stale symlink (excluded by mode): "+filepath.Join(fixture.pi, "demo"))
+	assertLinkTarget(t, filepath.Join(fixture.pi, "demo"), fixture.storePath())
+}
+
+func TestUniversalOnlyStillRejectsUnknownAgent(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "universal-only", nil)
+
+	_, err := runCLI(t, "install", "-y", "--agents", "bogus")
+	if err == nil {
+		t.Fatal("unknown --agents under universal-only returned nil error")
+	}
+	if !strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error %q does not name the unknown agent", err)
+	}
+	assertPathMissing(t, fixture.storePath())
+}
+
+// assertOutsideInstalledSection verifies a prune report line is not rendered
+// inside the Installed skills section.
+func assertOutsideInstalledSection(t *testing.T, output, fragment string) {
+	t.Helper()
+	installed := strings.Index(output, "Installed skills")
+	pruned := strings.Index(output, "Pruned symlinks")
+	at := strings.Index(output, fragment)
+	if pruned == -1 {
+		t.Fatalf("missing Pruned symlinks section:\n%s", output)
+	}
+	if at < pruned {
+		t.Fatalf("%q reported before the Pruned symlinks section (installed at %d):\n%s", fragment, installed, output)
+	}
+}
+
+func TestReinstallPruneReportIsSeparateSection(t *testing.T) {
+	fixture := newModeFixture(t)
+	fixture.writeConfig(t, "agent-specific", nil)
+	if _, err := runCLI(t, "install", "-y"); err != nil {
+		t.Fatalf("initial install failed: %v", err)
+	}
+
+	fixture.writeConfig(t, "agent-specific", []string{"pi"})
+	output, err := runCLI(t, "install", "-y", "--prune")
+	if err != nil {
+		t.Fatalf("prune install returned error: %v\n%s", err, output)
+	}
+	link := filepath.Join(fixture.pi, "demo")
+	assertOutputContains(t, output, "Pruned symlinks", "symlink deleted: "+link)
+	assertOutsideInstalledSection(t, output, "symlink deleted: "+link)
+	// The per-skill entry itself only reports what this run did to the skill,
+	// whether that ended as installed or skipped.
+	itemStart := strings.Index(output, "      - demo (")
+	prunedStart := strings.Index(output, "Pruned symlinks")
+	if itemStart == -1 || prunedStart < itemStart {
+		t.Fatalf("unexpected report layout:\n%s", output)
+	}
+	if block := output[itemStart:prunedStart]; strings.Contains(block, "symlink deleted") {
+		t.Errorf("skill entry reports a pruned link:\n%s", output)
 	}
 }

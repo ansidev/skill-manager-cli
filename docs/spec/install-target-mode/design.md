@@ -127,7 +127,7 @@ type SkillEntry struct {
 func ValidateTargetGraph(c *Config) error
 ```
 
-Rules: `Validate` rejects an `install_mode` outside the two constants (empty means default). `ValidateTargetGraph` rejects an `excluded_dirs` entry that is not a key of `Dirs`, and — only when `install_mode` is `agent-specific` — a configuration whose usable `dirs` set is empty.
+Rules: `Validate` rejects an `install_mode` outside the two constants (empty means default). `ValidateTargetGraph` rejects an `excluded_dirs` entry that is not a key of `Dirs`. The empty-target rule lives in `targetdirs.ResolveFor` instead of `ValidateTargetGraph`: the same config can be agent-specific for one invocation and overridden to `universal-only` by `--install-mode`, so the check belongs to resolution, not to loading.
 
 ### `internal/targetdirs`
 
@@ -165,7 +165,8 @@ Stale-link semantics for an exclusion: switching `agent-specific` plus `excluded
 - `installSkill` in `universal-only` mode stores the skill and returns `actionInstalled`/`actionSkipped` without calling `linkTargets`.
 - `apply` replaces its single `targetdirs.Resolve` call with a per-entry `ResolveFor`; the run-level mode is resolved once and reused for every repository (requirement 2.3). `apply` gains the empty-target guard that `install`/`uninstall` already have.
 - New `printTargetPlan(w io.Writer, plan Plan, skills []string)`: writes `Target mode: <mode> (from <source>)` and, per skill, the exact link paths; writes `no target directories (store copy only)` for `universal-only`.
-- New `staleLinks(storeRoot, skillName string, plan Plan, cfg *config.Config) []string`: for each configured directory outside `plan.Dirs`, `Lstat` `<dir>/<skill>`; keep it when it is a symlink resolving to the store path. With `--prune`, `store.UnlinkManagedSkill` removes it and the path is appended to `outcome.DeletedLinks`; without `--prune` it is appended to a new `outcome.StaleLinks` and rendered by `logSummary` as `stale symlink (excluded by mode): <path>`.
+- New `reconcileExcludedLinks(storeRoot, skillName string, cfg *config.Config, plan Plan, prune bool) (stale []staleLink, deleted []string, err error)`: for each configured directory outside `plan.Dirs`, `Lstat` `<dir>/<skill>`; keep it when it is a symlink resolving to the store path. With `--prune`, `store.UnlinkManagedSkill` removes it and the path is appended to `outcome.DeletedLinks`; without `--prune` it is appended to `outcome.StaleLinks` and rendered by `logSummary` as `stale symlink (excluded by mode): <link> -> <store>`.
+- `removeSkill` reuses that reconciler with the configuration the invocation loaded, so `apply --config <path>` reports and prunes the same links the install created.
 - `--prune` with `--dry-run` reports the paths without invoking the store mutation.
 
 ## Requirements traceability
